@@ -25,7 +25,8 @@ def main():
     args = parser.parse_args()
 
     df = pd.read_csv(args.csv_file)
-    required = {"M", "N", "K", "method", "kernel_ms", "packing_ms", "total_ms"}
+    required = {"M", "N", "K", "method", "kernel_ms", "packing_ms", "total_ms",
+                "total_ms_var"}
     missing = required - set(df.columns)
     if missing:
         raise SystemExit(f"CSV is missing columns: {sorted(missing)}")
@@ -35,7 +36,15 @@ def main():
         index=["M", "N", "K"], columns="method",
         values="total_ms", aggfunc="first"
     ).reset_index()
-    binary = df[df["method"] == "Binary_XNOR_popcount"].copy()
+    # Spread of the repetitions: standard deviation = sqrt(sample variance).
+    pivot_std = df.pivot_table(
+        index=["M", "N", "K"], columns="method",
+        values="total_ms_var", aggfunc="first"
+    ).reset_index().pipe(
+        lambda t: t.assign(**{c: t[c] ** 0.5 for c in t.columns
+                              if c not in ("M", "N", "K")})
+    )
+    binary =df[df["method"] == "Binary_XNOR_popcount"].copy()
     binary["configuration"] = binary.apply(
         lambda r: f"{int(r.M)}x{int(r.N)}, K={int(r.K)}", axis=1
     )
@@ -56,11 +65,18 @@ def main():
         (width, "Binary_XNOR_popcount", "Binary (pack + kernel)"),
     ]:
         if method in pivot.columns:
-            ax.bar([i + offset for i in x], pivot[method], width, label=label)
+            median = pivot[method]
+            std = pivot_std[method]
+            # Clip the lower whisker so it stays positive on the log axis.
+            lower = std.clip(upper=median * 0.95)
+            ax.bar([i + offset for i in x], median, width, label=label,
+                   yerr=[lower, std], capsize=2,
+                   error_kw={"elinewidth": 0.8})
     ax.set_yscale("log")
     ax.set_xticks(list(x))
     ax.set_xticklabels(pivot["configuration"], rotation=55, ha="right")
-    ax.set_ylabel("Median execution time (ms, log scale)")
+    ax.set_ylabel("Median execution time (ms, log scale)\n"
+                  "error bars: ±1 std = ±√variance")
     ax.set_title("Matrix multiplication execution time")
     ax.grid(axis="y", alpha=0.25)
     ax.legend()

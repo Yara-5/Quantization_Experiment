@@ -37,6 +37,10 @@ struct Timing {
     double kernel_ms = 0.0;
     double packing_ms = 0.0;
     double total_ms = 0.0;
+    // Sample variance (n - 1) of the repetitions, in ms^2.
+    double kernel_var = 0.0;
+    double packing_var = 0.0;
+    double total_var = 0.0;
 };
 
 struct Result {
@@ -158,8 +162,11 @@ void matmul_binary_xnor_popcount(const std::vector<std::uint64_t>& packed_A,
     }
 }
 
+// Returns the median time in ms. If variance_ms2 is given, it also receives
+// the sample variance (n - 1 in the denominator) of the timed repetitions.
 template <typename Function>
-double median_time_ms(Function function, int repetitions) {
+double median_time_ms(Function function, int repetitions,
+                      double* variance_ms2 = nullptr) {
     std::vector<double> samples;
     samples.reserve(repetitions);
 
@@ -173,6 +180,15 @@ double median_time_ms(Function function, int repetitions) {
         const double ms =
             std::chrono::duration<double, std::milli>(stop - start).count();
         samples.push_back(ms);
+    }
+
+    if (variance_ms2 != nullptr) {
+        const double n = static_cast<double>(samples.size());
+        const double mean =
+            std::accumulate(samples.begin(), samples.end(), 0.0) / n;
+        double squared = 0.0;
+        for (double x : samples) squared += (x - mean) * (x - mean);
+        *variance_ms2 = (samples.size() > 1) ? squared / (n - 1.0) : 0.0;
     }
 
     std::sort(samples.begin(), samples.end());
@@ -226,7 +242,8 @@ int main(int argc, char* argv[]) {
     }
 
     csv << "M,N,K,method,kernel_ms,packing_ms,total_ms,"
-           "speedup_vs_fp32,speedup_vs_int8,fp32_int8_macs,binary_64bit_words\n";
+           "speedup_vs_fp32,speedup_vs_int8,fp32_int8_macs,binary_64bit_words,"
+           "kernel_ms_var,packing_ms_var,total_ms_var\n";
     csv << std::fixed << std::setprecision(6);
 
     std::vector<Result> results;
@@ -266,14 +283,16 @@ int main(int argc, char* argv[]) {
 
             t_fp.kernel_ms = median_time_ms(
                 [&] { matmul_fp32(A_fp, B_fp, C_fp, M, N, K); },
-                repetitions);
+                repetitions, &t_fp.kernel_var);
             t_fp.total_ms = t_fp.kernel_ms;
+            t_fp.total_var = t_fp.kernel_var;
             g_sink += checksum(C_fp);
 
             t_i8.kernel_ms = median_time_ms(
                 [&] { matmul_int8(A_i8, B_i8, C_i8, M, N, K); },
-                repetitions);
+                repetitions, &t_i8.kernel_var);
             t_i8.total_ms = t_i8.kernel_ms;
+            t_i8.total_var = t_i8.kernel_var;
             g_sink += checksum(C_i8);
 
             const int words = (K + 63) / 64;
@@ -287,14 +306,14 @@ int main(int argc, char* argv[]) {
                     pack_binary_matrices(A_i8, B_i8, packed_A, packed_B,
                                          M, N, K);
                 },
-                repetitions);
+                repetitions, &t_bin.packing_var);
 
             t_bin.kernel_ms = median_time_ms(
                 [&] {
                     matmul_binary_xnor_popcount(
                         packed_A, packed_B, C_bin, M, N, K);
                 },
-                repetitions);
+                repetitions, &t_bin.kernel_var);
             // Measure end-to-end time directly. This is more accurate than
             // adding two independently measured medians.
             t_bin.total_ms = median_time_ms(
@@ -304,7 +323,7 @@ int main(int argc, char* argv[]) {
                     matmul_binary_xnor_popcount(
                         packed_A, packed_B, C_bin, M, N, K);
                 },
-                repetitions);
+                repetitions, &t_bin.total_var);
             g_sink += checksum(C_bin);
 
             if (!outputs_match(C_fp, C_i8, C_bin)) {
@@ -350,7 +369,10 @@ int main(int argc, char* argv[]) {
                     << result.speedup_binary_vs_fp32 << ','
                     << result.speedup_binary_vs_int8 << ','
                     << result.mac_count << ','
-                    << result.binary_word_count << '\n';
+                    << result.binary_word_count << ','
+                    << std::scientific << timing.kernel_var << ','
+                    << timing.packing_var << ',' << timing.total_var
+                    << std::fixed << '\n';
             };
 
             write_row("FP32", t_fp);
