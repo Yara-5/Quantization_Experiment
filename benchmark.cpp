@@ -14,6 +14,8 @@
 #include <intrin.h>
 #endif
 
+#include "simd_kernels.h"
+
 using Clock = std::chrono::steady_clock;
 
 // Portable 64-bit population count.
@@ -62,14 +64,20 @@ void matmul_fp32(const std::vector<float>& A,
                  std::vector<float>& C,
                  int M, int N, int K) {
     std::fill(C.begin(), C.end(), 0.0f);
+    // Index through local restrict pointers rather than the vectors: MSVC
+    // otherwise reloads the vectors' data pointers on every inner iteration
+    // (it cannot rule out aliasing, especially with int8_t, a char type).
+    const float* __restrict Ap = A.data();
+    const float* __restrict Bp = B.data();
+    float* __restrict Cp = C.data();
 
     for (int i = 0; i < M; ++i) {
         for (int k = 0; k < K; ++k) {
-            const float a = A[static_cast<std::size_t>(i) * K + k];
+            const float a = Ap[static_cast<std::size_t>(i) * K + k];
             const std::size_t b_row = static_cast<std::size_t>(k) * N;
             const std::size_t c_row = static_cast<std::size_t>(i) * N;
             for (int j = 0; j < N; ++j) {
-                C[c_row + j] += a * B[b_row + j];
+                Cp[c_row + j] += a * Bp[b_row + j];
             }
         }
     }
@@ -81,15 +89,21 @@ void matmul_int8(const std::vector<std::int8_t>& A,
                  std::vector<std::int32_t>& C,
                  int M, int N, int K) {
     std::fill(C.begin(), C.end(), 0);
+    // Index through local restrict pointers rather than the vectors: MSVC
+    // otherwise reloads the vectors' data pointers on every inner iteration
+    // (it cannot rule out aliasing, especially with int8_t, a char type).
+    const std::int8_t* __restrict Ap = A.data();
+    const std::int8_t* __restrict Bp = B.data();
+    std::int32_t* __restrict Cp = C.data();
 
     for (int i = 0; i < M; ++i) {
         for (int k = 0; k < K; ++k) {
             const std::int32_t a =
-                static_cast<std::int32_t>(A[static_cast<std::size_t>(i) * K + k]);
+                static_cast<std::int32_t>(Ap[static_cast<std::size_t>(i) * K + k]);
             const std::size_t b_row = static_cast<std::size_t>(k) * N;
             const std::size_t c_row = static_cast<std::size_t>(i) * N;
             for (int j = 0; j < N; ++j) {
-                C[c_row + j] += a * static_cast<std::int32_t>(B[b_row + j]);
+                Cp[c_row + j] += a * static_cast<std::int32_t>(Bp[b_row + j]);
             }
         }
     }
@@ -221,6 +235,180 @@ bool outputs_match(const std::vector<float>& fp,
         }
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// SIMD comparison. Runs after the scalar benchmark on the same matrices
+// (regenerated from the same seed in the same order) and writes
+// benchmark_simd.csv: the scalar CSV's columns plus speedup_vs_scalar, the
+// scalar total time of the same method divided by its SIMD total time.
+// ---------------------------------------------------------------------------
+int run_simd_benchmark(int repetitions,
+                       const std::vector<int>& output_sizes,
+                       const std::vector<int>& channel_counts,
+                       const std::vector<Result>& scalar_results) {
+    std::cout << "\n\nSIMD comparison: FP32 AVX2+FMA, INT8 AVX-VNNI, "
+                 "binary AVX2\n";
+    if (!simd::cpu_supports_simd_kernels()) {
+        std::cout << "Skipped: this CPU or OS does not support AVX2, FMA and "
+                     "AVX-VNNI.\n";
+        return 0;
+    }
+    std::cout << "Same input matrices and repetitions as the scalar run.\n\n";
+
+    const std::string output_path = "benchmark_simd.csv";
+    std::ofstream csv(output_path);
+    if (!csv) {
+        std::cerr << "Error: could not create " << output_path << '\n';
+        return 1;
+    }
+    csv << "M,N,K,method,kernel_ms,packing_ms,total_ms,"
+           "speedup_vs_fp32,speedup_vs_int8,fp32_int8_macs,binary_64bit_words,"
+           "kernel_ms_var,packing_ms_var,total_ms_var,speedup_vs_scalar\n";
+    csv << std::fixed << std::setprecision(6);
+
+    std::mt19937 rng(12345);
+    std::uniform_int_distribution<int> bit(0, 1);
+    std::size_t config_index = 0;
+
+    for (int size : output_sizes) {
+        for (int K : channel_counts) {
+            const int M = size;
+            const int N = size;
+            const std::size_t a_size = static_cast<std::size_t>(M) * K;
+            const std::size_t b_size = static_cast<std::size_t>(K) * N;
+            const std::size_t c_size = static_cast<std::size_t>(M) * N;
+
+            // Same generation order as the scalar run -> same matrices.
+            std::vector<float> A_fp(a_size), B_fp(b_size);
+            std::vector<std::int8_t> A_i8(a_size), B_i8(b_size);
+            for (std::size_t i = 0; i < a_size; ++i) {
+                const std::int8_t value = bit(rng) ? 1 : -1;
+                A_i8[i] = value;
+                A_fp[i] = static_cast<float>(value);
+            }
+            for (std::size_t i = 0; i < b_size; ++i) {
+                const std::int8_t value = bit(rng) ? 1 : -1;
+                B_i8[i] = value;
+                B_fp[i] = static_cast<float>(value);
+            }
+
+            // Untimed scalar reference for the correctness check.
+            std::vector<std::int32_t> C_ref(c_size);
+            matmul_int8(A_i8, B_i8, C_ref, M, N, K);
+
+            std::vector<float> C_fp(c_size);
+            std::vector<std::int32_t> C_i8(c_size), C_bin(c_size);
+            Timing t_fp, t_i8, t_bin;
+
+            // FP32: no packing.
+            t_fp.kernel_ms = median_time_ms(
+                [&] {
+                    simd::matmul_fp32(A_fp.data(), B_fp.data(), C_fp.data(),
+                                      M, N, K);
+                },
+                repetitions, &t_fp.kernel_var);
+            t_fp.total_ms = t_fp.kernel_ms;
+            t_fp.total_var = t_fp.kernel_var;
+            g_sink += checksum(C_fp);
+
+            // INT8: pack B into VNNI layout (+ column sums), then kernel.
+            std::vector<std::int8_t> B_q(simd::int8_packed_size(N, K));
+            std::vector<std::int32_t> colsum(N);
+            auto pack_i8 = [&] {
+                simd::pack_int8(B_i8.data(), B_q.data(), colsum.data(), N, K);
+            };
+            auto kernel_i8 = [&] {
+                simd::matmul_int8(A_i8.data(), B_q.data(), colsum.data(),
+                                  C_i8.data(), M, N, K);
+            };
+            t_i8.packing_ms =
+                median_time_ms(pack_i8, repetitions, &t_i8.packing_var);
+            t_i8.kernel_ms =
+                median_time_ms(kernel_i8, repetitions, &t_i8.kernel_var);
+            t_i8.total_ms = median_time_ms(
+                [&] { pack_i8(); kernel_i8(); },
+                repetitions, &t_i8.total_var);
+            g_sink += checksum(C_i8);
+
+            // Binary: pack signs into bits, then XOR + popcount kernel.
+            const int words = (K + 63) / 64;
+            std::vector<std::uint64_t> packed_A(
+                static_cast<std::size_t>(M) * words);
+            std::vector<std::uint64_t> packed_B(
+                static_cast<std::size_t>(words) * N);
+            auto pack_bin = [&] {
+                simd::pack_binary(A_i8.data(), B_i8.data(), packed_A.data(),
+                                  packed_B.data(), M, N, K);
+            };
+            auto kernel_bin = [&] {
+                simd::matmul_binary(packed_A.data(), packed_B.data(),
+                                    C_bin.data(), M, N, K);
+            };
+            t_bin.packing_ms =
+                median_time_ms(pack_bin, repetitions, &t_bin.packing_var);
+            t_bin.kernel_ms =
+                median_time_ms(kernel_bin, repetitions, &t_bin.kernel_var);
+            t_bin.total_ms = median_time_ms(
+                [&] { pack_bin(); kernel_bin(); },
+                repetitions, &t_bin.total_var);
+            g_sink += checksum(C_bin);
+
+            if (!outputs_match(C_fp, C_i8, C_bin) || C_i8 != C_ref) {
+                std::cerr << "ERROR: SIMD output mismatch for M=N=" << size
+                          << ", K=" << K << '\n';
+                return 2;
+            }
+
+            const Result& scalar = scalar_results[config_index++];
+            auto ratio = [](double num, double den) {
+                return (den > 0.0) ? num / den : 0.0;
+            };
+            const double speedup_vs_fp32 = ratio(t_fp.total_ms, t_bin.total_ms);
+            const double speedup_vs_int8 = ratio(t_i8.total_ms, t_bin.total_ms);
+            const double fp_vs_scalar = ratio(scalar.fp32.total_ms, t_fp.total_ms);
+            const double i8_vs_scalar = ratio(scalar.int8.total_ms, t_i8.total_ms);
+            const double bin_vs_scalar =
+                ratio(scalar.binary.total_ms, t_bin.total_ms);
+
+            std::cout << "M=N=" << std::setw(3) << size
+                      << ", K=" << std::setw(4) << K
+                      << " | FP32 " << std::setw(9) << t_fp.total_ms << " ms"
+                      << " | INT8 pack+kernel " << std::setw(9)
+                      << t_i8.total_ms << " ms"
+                      << " | Binary pack+kernel " << std::setw(9)
+                      << t_bin.total_ms << " ms"
+                      << std::setprecision(2)
+                      << " | binary vs FP32 " << speedup_vs_fp32 << "x"
+                      << " | vs scalar: FP32 " << fp_vs_scalar
+                      << "x, INT8 " << i8_vs_scalar
+                      << "x, binary " << bin_vs_scalar << "x"
+                      << std::setprecision(6) << '\n';
+
+            auto write_row = [&](const char* method, const Timing& timing,
+                                 double vs_scalar) {
+                csv << M << ',' << N << ',' << K << ',' << method << ','
+                    << timing.kernel_ms << ',' << timing.packing_ms << ','
+                    << timing.total_ms << ','
+                    << speedup_vs_fp32 << ',' << speedup_vs_int8 << ','
+                    << static_cast<std::uint64_t>(M) * N * K << ','
+                    << static_cast<std::uint64_t>(M) * N * words << ','
+                    << std::scientific << timing.kernel_var << ','
+                    << timing.packing_var << ',' << timing.total_var
+                    << std::fixed << ',' << vs_scalar << '\n';
+            };
+            write_row("FP32_SIMD", t_fp, fp_vs_scalar);
+            write_row("INT8_SIMD", t_i8, i8_vs_scalar);
+            write_row("Binary_SIMD", t_bin, bin_vs_scalar);
+        }
+    }
+
+    csv.close();
+    std::cout << "\nAll SIMD correctness checks passed (bit-exact vs scalar).\n";
+    std::cout << "Results written to: " << output_path << '\n';
+    std::cout << "INT8 and binary SIMD total_ms include packing; INT8 packing "
+                 "reorders B for vpdpbusd.\n";
+    return 0;
 }
 
 int main(int argc, char* argv[]) {
@@ -390,5 +578,6 @@ int main(int argc, char* argv[]) {
     std::cout << "FP32 and INT8 here are simple single-threaded C++ baselines,\n";
     std::cout << "not vendor-optimized BLAS / SIMD library implementations.\n";
 
-    return 0;
+    return run_simd_benchmark(repetitions, output_sizes, channel_counts,
+                              results);
 }
